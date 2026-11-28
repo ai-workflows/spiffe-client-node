@@ -21,7 +21,7 @@ import {
   fromContainerMetadata,
   fromInstanceMetadata,
 } from "@smithy/credential-provider-imds";
-import { chain, CredentialsProviderError } from "@smithy/property-provider";
+import { createHash } from "node:crypto";
 import { HttpRequest } from "@smithy/protocol-http";
 import { SignatureV4 } from "@smithy/signature-v4";
 import type { AwsCredentialIdentity, Provider } from "@smithy/types";
@@ -50,7 +50,27 @@ export function resolveCallerAuth(value: string | undefined | null): CallerAuth 
 
 /** Standard chain: environment keys, ECS task role, EC2 IMDSv2. */
 export function defaultAwsCredentialsProvider(): AwsCredentialsProvider {
-  return chain(fromEnv(), whenContainerEnv(fromContainerMetadata()), fromInstanceMetadata());
+  return chainProviders(fromEnv(), whenContainerEnv(fromContainerMetadata()), fromInstanceMetadata());
+}
+
+/**
+ * Try providers in order; move on only for errors the providers mark
+ * `tryNextLink` (credentials not configured here), as the SDK chain does.
+ * Kept local so the type graph does not pull in @smithy/core.
+ */
+function chainProviders(...providers: AwsCredentialsProvider[]): AwsCredentialsProvider {
+  return async () => {
+    let last: unknown;
+    for (const provider of providers) {
+      try {
+        return await provider();
+      } catch (err) {
+        last = err;
+        if (!(err as { tryNextLink?: boolean } | null)?.tryNextLink) throw err;
+      }
+    }
+    throw last ?? new Error("no credential providers");
+  };
 }
 
 /**
@@ -64,12 +84,47 @@ function whenContainerEnv(inner: AwsCredentialsProvider): AwsCredentialsProvider
       !process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI &&
       !process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI
     ) {
-      throw new CredentialsProviderError("no container credentials configured", {
+      throw Object.assign(new Error("no container credentials configured"), {
         tryNextLink: true,
       });
     }
     return inner();
   };
+}
+
+/** Printable ASCII without spaces: no whitespace or control characters. */
+export function isValidAudience(audience: unknown): audience is string {
+  return typeof audience === "string" && /^[\x21-\x7e]+$/.test(audience);
+}
+
+/**
+ * Longest we will wait for the next wall-clock second. A normal wait is
+ * under one second; more means the clock moved backwards, and we fail
+ * closed rather than stall.
+ */
+const MAX_SECOND_WAIT_MS = 2000;
+
+/**
+ * Last second a proof was signed, per credential identity (sha256 of access
+ * key id + session token; the raw values are never stored). Module-level
+ * on purpose: two fetchers or clients in one process with the same
+ * credentials must not sign in the same second either. Sharing the same
+ * static keys across processes is not supported: the bridge would reject
+ * the second one as a replay.
+ */
+const lastSignedSecond = new Map<string, number>();
+
+function credentialKey(creds: AwsCredentialIdentity): string {
+  return createHash("sha256")
+    .update(creds.accessKeyId)
+    .update("\0")
+    .update(creds.sessionToken ?? "")
+    .digest("hex");
+}
+
+/** Forget the per-credential guard (tests only). */
+export function resetAwsProofState(): void {
+  lastSignedSecond.clear();
 }
 
 export interface AwsTokenFetcherOptions {
@@ -92,12 +147,12 @@ export class AwsTokenFetcher {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private cached: AwsCredentialIdentity | undefined;
-  private lastSignedSecond = -1;
-  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: AwsTokenFetcherOptions) {
-    if (!options.audience) {
-      throw new Error("AwsTokenFetcher: `audience` is required");
+    if (!isValidAudience(options.audience)) {
+      throw new Error(
+        "AwsTokenFetcher: `audience` is required and must not contain whitespace or control characters",
+      );
     }
     const region = options.region || DEFAULT_AWS_REGION;
     if (!/^[a-z0-9-]+$/.test(region)) {
@@ -112,26 +167,36 @@ export class AwsTokenFetcher {
   }
 
   /**
-   * Mint a fresh proof. Never cached; concurrent calls are serialised and
-   * each lands in its own wall-clock second.
+   * Mint a fresh proof. Never cached or reused. Proofs for different SVID
+   * audiences all carry the same bridge audience, so they are signed one
+   * second apart; each is single use, so there is no batching.
    */
-  fetchToken(): Promise<string> {
-    const run = this.queue.then(() => this.mint());
-    this.queue = run.catch(() => undefined);
-    return run;
-  }
-
-  private async mint(): Promise<string> {
+  async fetchToken(): Promise<string> {
     const creds = await this.getCredentials();
-    // Wait for a second we have not signed in yet.
+    const key = credentialKey(creds);
+    // Wait for a second this credential has not signed in yet. The check
+    // and the update below have no await between them, so concurrent
+    // callers cannot both take the same second.
     for (;;) {
       const nowMs = this.now();
       const second = Math.floor(nowMs / 1000);
-      if (second > this.lastSignedSecond) {
-        this.lastSignedSecond = second;
+      const last = lastSignedSecond.get(key) ?? -1;
+      if (second > last) {
+        lastSignedSecond.set(key, second);
+        if (lastSignedSecond.size > 1024) this.prune(second);
         return this.sign(creds, new Date(second * 1000));
       }
-      await this.sleep((this.lastSignedSecond + 1) * 1000 - nowMs + 1);
+      const wait = (last + 1) * 1000 - nowMs + 1;
+      if (wait > MAX_SECOND_WAIT_MS) {
+        throw new Error("aws proof: clock moved backwards");
+      }
+      await this.sleep(wait);
+    }
+  }
+
+  private prune(second: number): void {
+    for (const [k, v] of lastSignedSecond) {
+      if (v < second - 3600) lastSignedSecond.delete(k);
     }
   }
 
@@ -140,7 +205,16 @@ export class AwsTokenFetcher {
     if (c && c.expiration && c.expiration.getTime() - this.now() > CREDENTIAL_REFRESH_MS) {
       return c;
     }
-    const fresh = await this.credentials();
+    let fresh: AwsCredentialIdentity;
+    try {
+      fresh = await this.credentials();
+    } catch {
+      // Provider errors can carry response bodies; keep ours generic.
+      throw new Error("aws proof: credentials unavailable");
+    }
+    if (fresh.expiration && fresh.expiration.getTime() <= this.now()) {
+      throw new Error("aws proof: credentials expired");
+    }
     // Static credentials (no expiry) are re-read each time: env may change.
     this.cached = fresh.expiration ? fresh : undefined;
     return fresh;

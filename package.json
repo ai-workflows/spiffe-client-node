@@ -38,7 +38,6 @@
     "@aws-crypto/sha256-js": "5.2.0",
     "@aws-sdk/credential-provider-env": "3.972.84",
     "@smithy/credential-provider-imds": "4.5.2",
-    "@smithy/property-provider": "4.5.2",
     "@smithy/protocol-http": "5.6.2",
     "@smithy/signature-v4": "5.7.5",
     "@smithy/types": "4.20.0",

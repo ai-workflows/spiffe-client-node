@@ -1,6 +1,11 @@
 import { jwtVerify, type JWTVerifyGetKey } from "jose";
 import { SvidCache } from "./cache.js";
-import { AwsTokenFetcher, resolveCallerAuth, type CallerAuth } from "./aws_token.js";
+import {
+  AwsTokenFetcher,
+  isValidAudience,
+  resolveCallerAuth,
+  type CallerAuth,
+} from "./aws_token.js";
 import { GoogleTokenFetcher } from "./google_token.js";
 import { buildBridgeJwks } from "./jwks.js";
 import { isSpiffeId, type JwtSvid, type SpiffeId } from "./types.js";
@@ -39,9 +44,11 @@ export interface SpiffeClientOptions {
   callerAuth?: CallerAuth;
 
   /**
-   * Audience the bridge is configured with (`aws` mode: the signed
-   * `x-spire-bridge-audience` header). Defaults to `SPIRE_BRIDGE_AUDIENCE`,
-   * then `bridgeUrl`.
+   * Audience the bridge is configured with: the signed
+   * `x-spire-bridge-audience` header in `aws` mode. Required in `aws` mode
+   * (here or in `SPIRE_BRIDGE_AUDIENCE`); there is no default, because a
+   * guessed audience would only fail at the bridge. No whitespace or
+   * control characters. Ignored in `google` mode.
    */
   bridgeAudience?: string;
 
@@ -52,7 +59,9 @@ export interface SpiffeClientOptions {
   awsRegion?: string;
 
   /**
-   * Override the AwsTokenFetcher (tests only).
+   * Override the AwsTokenFetcher. Tests only: production code must let the
+   * client build it from `bridgeAudience` / `awsRegion` so those are
+   * validated.
    */
   awsTokens?: AwsTokenFetcher;
 
@@ -110,13 +119,16 @@ export class SpiffeClient {
       options.callerAuth ?? process.env.SPIRE_BRIDGE_CALLER_AUTH,
     );
     if (callerAuth === "aws") {
+      const audience = options.bridgeAudience || process.env.SPIRE_BRIDGE_AUDIENCE;
+      if (!options.awsTokens && !isValidAudience(audience)) {
+        throw new Error(
+          "SpiffeClient: aws caller auth requires `bridgeAudience` (or SPIRE_BRIDGE_AUDIENCE) without whitespace or control characters",
+        );
+      }
       this.aws =
         options.awsTokens ??
         new AwsTokenFetcher({
-          audience:
-            options.bridgeAudience ||
-            process.env.SPIRE_BRIDGE_AUDIENCE ||
-            this.bridgeUrl,
+          audience: audience as string,
           region: options.awsRegion || process.env.SPIRE_BRIDGE_AWS_REGION,
         });
     }

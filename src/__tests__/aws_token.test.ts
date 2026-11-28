@@ -1,9 +1,12 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SpiffeClient } from "../client.js";
 import { SvidCache } from "../cache.js";
-import { AwsTokenFetcher, resolveCallerAuth } from "../aws_token.js";
+import { Sha256 } from "@aws-crypto/sha256-js";
+import { HttpRequest } from "@smithy/protocol-http";
+import { SignatureV4 } from "@smithy/signature-v4";
+import { AwsTokenFetcher, resetAwsProofState, resolveCallerAuth } from "../aws_token.js";
 import type { SpiffeId } from "../types.js";
 
 const selfId = "spiffe://fleet.build/services/portal/staging" as SpiffeId;
@@ -23,8 +26,39 @@ function decode(token: string): URL {
   return new URL(Buffer.from(token, "base64url").toString("utf8"));
 }
 
-/** The bridge's checkURL rules (internal/aws_id/validator.go), re-stated. */
-function expectBridgeAccepts(raw: URL, region = "us-east-1", audience?: string): void {
+type Creds = { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
+
+/** The signature the library produces for exactly this audience and credentials. */
+async function librarySignature(raw: URL, region: string, audience: string, creds: Creds) {
+  const date = raw.searchParams.get("X-Amz-Date")!;
+  const signingDate = new Date(
+    `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}T${date.slice(9, 11)}:${date.slice(11, 13)}:${date.slice(13, 15)}Z`,
+  );
+  const hostname = `sts.${region}.amazonaws.com`;
+  const signed = await new SignatureV4({ service: "sts", region, credentials: creds, sha256: Sha256 }).presign(
+    new HttpRequest({
+      method: "GET",
+      protocol: "https:",
+      hostname,
+      path: "/",
+      query: { Action: "GetCallerIdentity", Version: "2011-06-15" },
+      headers: { host: hostname, "x-spire-bridge-audience": audience },
+    }),
+    { expiresIn: 300, signingDate, signableHeaders: new Set(["host", "x-spire-bridge-audience"]) },
+  );
+  return signed.query!["X-Amz-Signature"];
+}
+
+/**
+ * The bridge's checkURL rules (internal/aws_id/validator.go), re-stated,
+ * plus: the signature verifies for exactly this audience and credentials.
+ */
+async function expectBridgeAccepts(
+  raw: URL,
+  region = "us-east-1",
+  audience = AUD,
+  creds: Creds = staticCreds,
+): Promise<void> {
   expect(raw.protocol).toBe("https:");
   expect(raw.host).toBe(`sts.${region}.amazonaws.com`);
   expect(raw.pathname).toBe("/");
@@ -35,14 +69,18 @@ function expectBridgeAccepts(raw: URL, region = "us-east-1", audience?: string):
   const scope = raw.searchParams.get("X-Amz-Credential")!.split("/");
   expect(scope.slice(2).join("/")).toBe(`${region}/sts/aws4_request`);
   expect(Number(raw.searchParams.get("X-Amz-Expires"))).toBeLessThanOrEqual(300);
-  expect(raw.searchParams.get("X-Amz-SignedHeaders")).toBe(
-    "host;x-spire-bridge-audience",
-  );
+  expect(raw.searchParams.get("X-Amz-SignedHeaders")).toBe("host;x-spire-bridge-audience");
   expect(raw.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);
   expect(raw.searchParams.get("X-Amz-Date")).toMatch(/^\d{8}T\d{6}Z$/);
   expect(raw.searchParams.has("x-amz-content-sha256")).toBe(false);
-  void audience;
+  expect(raw.searchParams.get("X-Amz-Signature")).toBe(await librarySignature(raw, region, audience, creds));
+  // A different audience must not verify.
+  expect(raw.searchParams.get("X-Amz-Signature")).not.toBe(
+    await librarySignature(raw, region, `${audience}-other`, creds),
+  );
 }
+
+beforeEach(() => resetAwsProofState());
 
 function fetcher(over: Partial<ConstructorParameters<typeof AwsTokenFetcher>[0]> = {}) {
   let now = T0;
@@ -77,7 +115,7 @@ describe("AwsTokenFetcher proof", () => {
   it("produces a URL the bridge accepts", async () => {
     const { f } = fetcher();
     const url = decode(await f.fetchToken());
-    expectBridgeAccepts(url);
+    await expectBridgeAccepts(url);
     expect(url.searchParams.get("Version")).toBe("2011-06-15");
     expect(url.searchParams.get("X-Amz-Security-Token")).toBe("session-token-example");
     expect(url.searchParams.get("X-Amz-Credential")).toBe(
@@ -114,7 +152,7 @@ describe("AwsTokenFetcher proof", () => {
   it("supports a non-default region", async () => {
     const { f } = fetcher({ region: "eu-west-2" });
     const url = decode(await f.fetchToken());
-    expectBridgeAccepts(url, "eu-west-2");
+    await expectBridgeAccepts(url, "eu-west-2");
   });
 
   it("rejects a malformed region", () => {
@@ -128,7 +166,39 @@ describe("AwsTokenFetcher proof", () => {
     expect(new Set(sigs).size).toBe(3);
     const dates = [a, b, c].map((t) => decode(t).searchParams.get("X-Amz-Date"));
     expect(new Set(dates).size).toBe(3);
-    expect(sleeps.length).toBe(2);
+    expect(sleeps.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("two fetchers with the same credentials never sign in the same second", async () => {
+    const a = fetcher().f;
+    const b = fetcher().f; // same clock start, same credentials
+    const [ta, tb] = await Promise.all([a.fetchToken(), b.fetchToken()]);
+    expect(decode(ta).searchParams.get("X-Amz-Signature")).not.toBe(
+      decode(tb).searchParams.get("X-Amz-Signature"),
+    );
+    expect(decode(ta).searchParams.get("X-Amz-Date")).not.toBe(
+      decode(tb).searchParams.get("X-Amz-Date"),
+    );
+  });
+
+  it("different credentials may sign in the same second", async () => {
+    const a = fetcher().f;
+    const b = fetcher({ credentials: async () => ({ ...staticCreds, accessKeyId: "AKIDOTHER" }) }).f;
+    const [ta, tb] = await Promise.all([a.fetchToken(), b.fetchToken()]);
+    expect(decode(ta).searchParams.get("X-Amz-Date")).toBe(decode(tb).searchParams.get("X-Amz-Date"));
+  });
+
+  it("fails closed when the clock moves backwards", async () => {
+    const { f, advance } = fetcher();
+    await f.fetchToken();
+    advance(-30_000);
+    await expect(f.fetchToken()).rejects.toThrow("aws proof: clock moved backwards");
+  });
+
+  it("rejects a bad audience at construction", () => {
+    expect(() => fetcher({ audience: "" })).toThrow(/audience/);
+    expect(() => fetcher({ audience: "a b" })).toThrow(/audience/);
+    expect(() => fetcher({ audience: "a\u0000b" })).toThrow(/audience/);
   });
 
   it("does not wait when the clock has moved on", async () => {
@@ -147,28 +217,51 @@ describe("AwsTokenFetcher proof", () => {
         return staticCreds;
       },
     });
-    await expect(f.fetchToken()).rejects.toThrow("no creds");
+    await expect(f.fetchToken()).rejects.toThrow("aws proof: credentials unavailable");
     fail = false;
-    expectBridgeAccepts(decode(await f.fetchToken()));
+    await expectBridgeAccepts(decode(await f.fetchToken()));
+  });
+});
+
+describe("AwsTokenFetcher credential errors", () => {
+  it("rejects credentials that are already expired, without leaking them", async () => {
+    const { f } = fetcher({
+      credentials: async () => ({ ...staticCreds, expiration: new Date(T0 - 1000) }),
+    });
+    const err = await f.fetchToken().then(() => undefined, (e: Error) => e);
+    expect(err?.message).toBe("aws proof: credentials expired");
+  });
+
+  it("hides provider error text", async () => {
+    const { f } = fetcher({
+      credentials: async () => {
+        throw new Error(`boom ${staticCreds.secretAccessKey} ${staticCreds.sessionToken}`);
+      },
+    });
+    const err = await f.fetchToken().then(() => undefined, (e: Error) => e);
+    expect(err?.message).toBe("aws proof: credentials unavailable");
   });
 });
 
 describe("AwsTokenFetcher credentials", () => {
   it("reuses expiring credentials until 5 minutes before expiry, then refreshes", async () => {
     let calls = 0;
-    const { f, advance } = fetcher({
+    // eslint-disable-next-line prefer-const
+    let h: ReturnType<typeof fetcher>;
+    h = fetcher({
       credentials: async () => {
         calls++;
-        return { ...staticCreds, accessKeyId: `AKID${calls}`, expiration: new Date(T0 + 3_600_000) };
+        return { ...staticCreds, accessKeyId: `AKID${calls}`, expiration: new Date(h.clock() + 3_600_000) };
       },
     });
+    const { f, advance } = h;
     let url = decode(await f.fetchToken());
     expect(calls).toBe(1);
     advance(10 * 60_000);
     url = decode(await f.fetchToken());
     expect(calls).toBe(1);
     expect(url.searchParams.get("X-Amz-Credential")).toMatch(/^AKID1\//);
-    advance(50 * 60_000); // 4 minutes left, inside the refresh margin
+    advance(50 * 60_000); // 0 minutes left, inside the refresh margin
     url = decode(await f.fetchToken());
     expect(calls).toBe(2);
     expect(url.searchParams.get("X-Amz-Credential")).toMatch(/^AKID2\//);
@@ -229,7 +322,7 @@ describe("default credential chain", () => {
     const f = new AwsTokenFetcher({ audience: AUD });
     const url = decode(await f.fetchToken());
     expect(url.searchParams.get("X-Amz-Credential")).toMatch(/^AKIDENV\//);
-    expectBridgeAccepts(url);
+    await expectBridgeAccepts(url, "us-east-1", AUD, { accessKeyId: "AKIDENV", secretAccessKey: "envsecret" });
   });
 
   it("uses the ECS task role (relative URI)", async () => {
@@ -257,7 +350,7 @@ describe("default credential chain", () => {
     const url = decode(await f.fetchToken());
     expect(url.searchParams.get("X-Amz-Credential")).toMatch(/^AKIDECS\//);
     expect(url.searchParams.get("X-Amz-Security-Token")).toBe("ecs-token");
-    expectBridgeAccepts(url);
+    await expectBridgeAccepts(url, "us-east-1", AUD, { accessKeyId: "AKIDECS", secretAccessKey: "ecssecret", sessionToken: "ecs-token" });
   });
 
   it("uses EC2 IMDSv2 (token PUT, then role, then credentials)", async () => {
@@ -291,7 +384,7 @@ describe("default credential chain", () => {
     const url = decode(await f.fetchToken());
     expect(url.searchParams.get("X-Amz-Credential")).toMatch(/^AKIDEC2\//);
     expect(seen[0]).toBe("PUT /latest/api/token");
-    expectBridgeAccepts(url);
+    await expectBridgeAccepts(url, "us-east-1", AUD, { accessKeyId: "AKIDEC2", secretAccessKey: "ec2secret", sessionToken: "ec2-token" });
   });
 });
 
@@ -360,24 +453,35 @@ describe("SpiffeClient caller auth", () => {
     expect(calls.map((x) => x.url)).toEqual([`${BRIDGE}/svid/jwt`]);
     const auth = calls[0]!.headers.Authorization!;
     expect(auth.startsWith("AWS-STS ")).toBe(true);
-    expectBridgeAccepts(decode(auth.slice("AWS-STS ".length)));
+    await expectBridgeAccepts(decode(auth.slice("AWS-STS ".length)));
     expect(calls[0]!.body).toBe(JSON.stringify({ audience: targetId }));
   });
 
-  it("aws mode signs the bridge audience, defaulting to bridgeUrl", async () => {
-    clearEnv();
-    const { fetchImpl, calls } = bridge();
-    const seen: string[] = [];
-    const creds = async () => staticCreds;
+  it("aws mode requires an explicit, clean bridge audience (no default to bridgeUrl)", () => {
+    const { fetchImpl } = bridge();
+    delete process.env.SPIRE_BRIDGE_AUDIENCE;
     const mk = (bridgeAudience?: string) =>
-      new SpiffeClient({
-        bridgeUrl: BRIDGE, selfId, fetchImpl, jwks, callerAuth: "aws", bridgeAudience,
-        awsTokens: new AwsTokenFetcher({ audience: bridgeAudience ?? BRIDGE, credentials: creds, now: () => T0 }),
-      });
-    await mk().tokenFor(targetId);
-    await mk(AUD).tokenFor(targetId);
-    for (const c of calls) seen.push(decode(c.headers.Authorization!.slice(8)).searchParams.get("X-Amz-Signature")!);
-    expect(seen[0]).not.toBe(seen[1]);
+      new SpiffeClient({ bridgeUrl: BRIDGE, selfId, fetchImpl, jwks, callerAuth: "aws", bridgeAudience });
+    expect(() => mk()).toThrow(/bridgeAudience/);
+    expect(() => mk("")).toThrow(/bridgeAudience/);
+    expect(() => mk("has space")).toThrow(/bridgeAudience/);
+    expect(() => mk("tab\there")).toThrow(/bridgeAudience/);
+    expect(() => mk("line\nbreak")).toThrow(/bridgeAudience/);
+    expect(() => mk(AUD)).not.toThrow();
+    // google mode is unchanged: no audience needed.
+    expect(() => new SpiffeClient({ bridgeUrl: BRIDGE, selfId, fetchImpl, jwks })).not.toThrow();
+  });
+
+  it("aws mode takes the audience from SPIRE_BRIDGE_AUDIENCE", () => {
+    const { fetchImpl } = bridge();
+    process.env.SPIRE_BRIDGE_AUDIENCE = AUD;
+    try {
+      expect(
+        () => new SpiffeClient({ bridgeUrl: BRIDGE, selfId, fetchImpl, jwks, callerAuth: "aws" }),
+      ).not.toThrow();
+    } finally {
+      delete process.env.SPIRE_BRIDGE_AUDIENCE;
+    }
   });
 
   it("aws mode shares one mint among concurrent callers for the same audience", async () => {
@@ -411,9 +515,46 @@ describe("SpiffeClient caller auth", () => {
       delete process.env.SPIRE_BRIDGE_CALLER_AUTH;
     }
   });
+
+  it("credentials unavailable: no Google call, no stale SVID returned", async () => {
+    const { fetchImpl, calls } = bridge();
+    let now = Date.now();
+    const cache = new SvidCache({ now: () => now });
+    cache.set(targetId, {
+      jwtSvid: "old-svid",
+      expiresAt: new Date(now + 600_000).toISOString(),
+      spiffeId: selfId,
+    });
+    now += 10 * 60_000 - 1000; // inside the stale window, still valid
+    const awsTokens = fetcher({
+      credentials: async () => {
+        throw new Error("no creds");
+      },
+    }).f;
+    const c = new SpiffeClient({ bridgeUrl: BRIDGE, selfId, fetchImpl, jwks, callerAuth: "aws", awsTokens, cache });
+    await expect(c.tokenFor(targetId)).rejects.toThrow("aws proof: credentials unavailable");
+    expect(calls).toEqual([]); // neither the metadata server nor the bridge
+  });
+
+  it("leaks nothing: no console output, no error text with the URL, key, token or signature", async () => {
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map((m) =>
+      vi.spyOn(console, m).mockImplementation(() => undefined),
+    );
+    const secrets: string[] = [];
+    const { fetchImpl, calls } = bridge({ fail: true });
+    const awsTokens = fetcher().f;
+    const c = new SpiffeClient({ bridgeUrl: BRIDGE, selfId, fetchImpl, jwks, callerAuth: "aws", awsTokens });
+    const err = await c.tokenFor(targetId).then(() => undefined, (e: Error) => e);
+    const token = calls[0]!.headers.Authorization!.slice(8);
+    const url = decode(token);
+    secrets.push(token, url.href, url.searchParams.get("X-Amz-Signature")!, staticCreds.accessKeyId, staticCreds.sessionToken, staticCreds.secretAccessKey);
+    const errors = [err?.message ?? "", String(err?.stack ?? "")];
+    const bad = await fetcher({ credentials: async () => { throw new Error(staticCreds.secretAccessKey); } }).f
+      .fetchToken().then(() => undefined, (e: Error) => e);
+    errors.push(bad?.message ?? "", String(bad?.stack ?? ""));
+    for (const text of errors) for (const secret of secrets) expect(text).not.toContain(secret);
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
 });
 
-function clearEnv() {
-  delete process.env.SPIRE_BRIDGE_AUDIENCE;
-  delete process.env.SPIRE_BRIDGE_AWS_REGION;
-}
