@@ -42,6 +42,20 @@ const claims = await spiffe.verify(req.headers.authorization!, {
 - **`fetch(input, options)`** — derives audience from `options.audience`, calls `tokenFor`, fires `fetch` with `Authorization: Bearer <svid>`.
 - **`verify(authHeader, opts)`** — validates the SVID against the trust bundle (fetched from spire-bridge), checks `exp`, `aud`, and `sub`. Returns the caller's SPIFFE ID.
 
+## Calling the bridge from AWS (`SPIRE_BRIDGE_CALLER_AUTH=aws`)
+
+By default the client proves who it is with a Google identity token from the metadata server. On AWS (ECS, EC2) set `SPIRE_BRIDGE_CALLER_AUTH=aws` (or pass `callerAuth: "aws"`). The client then sends `Authorization: AWS-STS <base64url(presigned sts:GetCallerIdentity URL)>` to `POST /svid/jwt`; the bridge verifies it with STS and maps the caller's IAM role to a SPIFFE ID. Everything after the token (request body, SVID cache, errors) is unchanged.
+
+| Setting | Env | Option | Default |
+| --- | --- | --- | --- |
+| Caller proof | `SPIRE_BRIDGE_CALLER_AUTH` | `callerAuth` | `google` (also when unset); any other value throws at construction |
+| Bridge audience (signed into the proof) | `SPIRE_BRIDGE_AUDIENCE` | `bridgeAudience` | `bridgeUrl` |
+| STS region | `SPIRE_BRIDGE_AWS_REGION` | `awsRegion` | `us-east-1` |
+
+Credentials come from the standard chain: environment keys, ECS task role (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` / `..._FULL_URI`), then EC2 IMDSv2. The presigned request is signed by `@smithy/signature-v4`; this package does not implement SigV4.
+
+Replay rule: the bridge accepts each signature once, and SigV4 is deterministic per second. So a proof is never cached or reused, concurrent mints for the same audience share one request, two proofs are never signed in the same second (the second waits for the next one), and any retry signs a new proof.
+
 ## Distribution
 
 Published to **GitHub Packages** under `@fleet/spiffe-client`. Consumer repos add the registry to their `.npmrc`:
