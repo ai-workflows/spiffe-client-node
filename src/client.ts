@@ -1,5 +1,11 @@
 import { jwtVerify, type JWTVerifyGetKey } from "jose";
 import { SvidCache } from "./cache.js";
+import {
+  AwsTokenFetcher,
+  isValidAudience,
+  resolveCallerAuth,
+  type CallerAuth,
+} from "./aws_token.js";
 import { GoogleTokenFetcher } from "./google_token.js";
 import { buildBridgeJwks } from "./jwks.js";
 import { isSpiffeId, type JwtSvid, type SpiffeId } from "./types.js";
@@ -27,6 +33,37 @@ export interface SpiffeClientOptions {
    * Override the GoogleTokenFetcher (tests only).
    */
   googleTokens?: GoogleTokenFetcher;
+
+  /**
+   * How this service proves who it is to spire-bridge. `google` (default,
+   * also when unset) sends a GCE metadata identity token as a Bearer
+   * header. `aws` sends a presigned sts:GetCallerIdentity proof as
+   * `Authorization: AWS-STS ...`. Falls back to the
+   * `SPIRE_BRIDGE_CALLER_AUTH` environment variable; any other value throws.
+   */
+  callerAuth?: CallerAuth;
+
+  /**
+   * Audience the bridge is configured with: the signed
+   * `x-spire-bridge-audience` header in `aws` mode. Required in `aws` mode
+   * (here or in `SPIRE_BRIDGE_AUDIENCE`); there is no default, because a
+   * guessed audience would only fail at the bridge. No whitespace or
+   * control characters. Ignored in `google` mode.
+   */
+  bridgeAudience?: string;
+
+  /**
+   * AWS region of the STS endpoint (`aws` mode). Defaults to
+   * `SPIRE_BRIDGE_AWS_REGION`, then `us-east-1`.
+   */
+  awsRegion?: string;
+
+  /**
+   * Override the AwsTokenFetcher. Tests only: production code must let the
+   * client build it from `bridgeAudience` / `awsRegion` so those are
+   * validated.
+   */
+  awsTokens?: AwsTokenFetcher;
 
   /**
    * Override the SvidCache (tests only). Defaults to a fresh cache with
@@ -59,6 +96,8 @@ export class SpiffeClient {
   private readonly selfId: SpiffeId;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly google: GoogleTokenFetcher;
+  private readonly aws: AwsTokenFetcher | undefined;
+  private readonly inflight = new Map<SpiffeId, Promise<JwtSvid>>();
   private readonly cache: SvidCache;
   private readonly jwks: JWTVerifyGetKey;
 
@@ -76,6 +115,23 @@ export class SpiffeClient {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.google =
       options.googleTokens ?? new GoogleTokenFetcher({ fetchImpl: this.fetchImpl });
+    const callerAuth = resolveCallerAuth(
+      options.callerAuth ?? process.env.SPIRE_BRIDGE_CALLER_AUTH,
+    );
+    if (callerAuth === "aws") {
+      const audience = options.bridgeAudience || process.env.SPIRE_BRIDGE_AUDIENCE;
+      if (!options.awsTokens && !isValidAudience(audience)) {
+        throw new Error(
+          "SpiffeClient: aws caller auth requires `bridgeAudience` (or SPIRE_BRIDGE_AUDIENCE) without whitespace or control characters",
+        );
+      }
+      this.aws =
+        options.awsTokens ??
+        new AwsTokenFetcher({
+          audience: audience as string,
+          region: options.awsRegion || process.env.SPIRE_BRIDGE_AWS_REGION,
+        });
+    }
     this.cache = options.cache ?? new SvidCache();
     this.jwks = options.jwks ?? buildBridgeJwks(this.bridgeUrl, { fetchImpl: this.fetchImpl });
   }
@@ -89,11 +145,30 @@ export class SpiffeClient {
       return hit.svid;
     }
 
-    const idToken = await this.google.fetchIdToken(this.bridgeUrl);
+    if (this.aws) {
+      // Each proof is single-use at the bridge, so concurrent callers for
+      // the same audience share one mint instead of each signing one.
+      const pending = this.inflight.get(audience);
+      if (pending) return pending;
+      const p = this.mintSvid(audience, hit?.svid);
+      this.inflight.set(audience, p);
+      try {
+        return await p;
+      } finally {
+        this.inflight.delete(audience);
+      }
+    }
+    return this.mintSvid(audience, hit?.svid);
+  }
+
+  private async mintSvid(audience: SpiffeId, stale: JwtSvid | undefined): Promise<JwtSvid> {
+    const authorization = this.aws
+      ? `AWS-STS ${await this.aws.fetchToken()}`
+      : `Bearer ${await this.google.fetchIdToken(this.bridgeUrl)}`;
     const res = await this.fetchImpl(`${this.bridgeUrl}/svid/jwt`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${idToken}`,
+        Authorization: authorization,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ audience }),
@@ -104,8 +179,8 @@ export class SpiffeClient {
       // If we have a stale-but-valid token cached, return it rather
       // than throwing — caller's request can still go out, and the
       // next call has a fresh chance to refresh.
-      if (hit) {
-        return hit.svid;
+      if (stale) {
+        return stale;
       }
       throw new Error(
         `spire-bridge /svid/jwt failed: ${res.status} ${res.statusText}: ${body.slice(0, 200)}`,

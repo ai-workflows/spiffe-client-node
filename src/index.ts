@@ -28,3 +28,11 @@ export {
   isSpiffeId,
   decodeJwtPayload,
 } from "./types.js";
+export {
+  AwsTokenFetcher,
+  defaultAwsCredentialsProvider,
+  resolveCallerAuth,
+  type AwsTokenFetcherOptions,
+  type AwsCredentialsProvider,
+  type CallerAuth,
+} from "./aws_token.js";
